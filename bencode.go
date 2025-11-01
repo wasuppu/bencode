@@ -2,141 +2,121 @@ package bencode
 
 import (
 	"bufio"
-	"bytes"
-	"crypto/sha1"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 	"unicode"
 )
 
 var (
 	ErrUnsupportedType = func(v any) error { return errorf("unsupported bencode type %T", v) }
 	ErrMalformedString = errors.New("malformed string")
+	ErrMismatchType    = errors.New("mismatch type")
+	ErrWrongMapKey     = func(v any) error { return errorf("expected string as key of map, got %T", v) }
 )
 
 func errorf(msg string, args ...any) error {
 	return fmt.Errorf(msg, args...)
 }
 
-type bencodeInfo struct {
-	Pieces      string `bencode:"pieces"`
-	PieceLength int    `bencode:"piece length"`
-	Length      int    `bencode:"length"`
-	Name        string `bencode:"name"`
-}
-
-func (info bencodeInfo) Hash() string {
-	hash := sha1.New()
-	m, err := StructToMap(info)
+func Unmarshal(reader io.Reader, v any) error {
+	if reflect.TypeOf(v).Kind() != reflect.Ptr {
+		return errorf("Attempt to unmarshal into a non-pointer")
+	}
+	r := bufio.NewReader(reader)
+	decoded, err := decode(r)
 	if err != nil {
-		panic(err)
+		return err
 	}
-	encodedInfo, err := Encode(m)
-	if err != nil {
-		panic(err)
-	}
-	io.Copy(hash, encodedInfo)
-	return string(hash.Sum(nil))
+	return unmarshalValue(decoded, reflect.Indirect(reflect.ValueOf(v)))
 }
 
-func (info bencodeInfo) PieceHashes() [][]byte {
-	var hashes [][]byte
-	for i := 0; i < len(info.Pieces); i += 20 {
-		hashes = append(hashes, []byte(info.Pieces[i:i+20]))
-	}
-	return hashes
-}
-
-func StructToMap(st any) (map[string]any, error) {
-	v := reflect.ValueOf(st)
-	if v.Kind() == reflect.Ptr {
-		v = v.Elem()
-	}
-	if v.Kind() != reflect.Struct {
-		return nil, errorf("failed to convert struct to map")
-	}
-
-	m := make(map[string]any)
-	t := v.Type()
-	for i := 0; i < v.NumField(); i++ {
-		f := v.Field(i)
-		if !f.CanInterface() {
-			continue
+func unmarshalValue(decoded any, v reflect.Value) (err error) {
+	switch d := decoded.(type) {
+	case string:
+		switch v.Kind() {
+		case reflect.String:
+			if !v.CanSet() {
+				x := ""
+				v = reflect.ValueOf(&x).Elem()
+			}
+			v.SetString(d)
+		case reflect.Interface:
+			v.Set(reflect.ValueOf(d))
+		default:
+			err = ErrMismatchType
 		}
-		m[t.Field(i).Tag.Get("bencode")] = f.Interface()
+	case int:
+		switch v.Kind() {
+		case reflect.Int:
+			v.SetInt(int64(d))
+		case reflect.Interface:
+			v.Set(reflect.ValueOf(d))
+		default:
+			err = ErrMismatchType
+		}
+	case []any:
+		if v.Kind() != reflect.Slice {
+			return ErrMismatchType
+		}
+		l := reflect.MakeSlice(v.Type(), len(d), len(d))
+		for i, e := range d {
+			if err = unmarshalValue(e, reflect.Indirect(l.Index(i))); err != nil {
+				return
+			}
+		}
+		v.Set(l)
+	case map[string]any:
+		t := v.Type()
+		for i := 0; i < v.NumField(); i++ {
+			f := v.Field(i)
+			if !f.CanSet() {
+				continue
+			}
+			key := t.Field(i).Tag.Get("bencode")
+			if key == "" {
+				key = strings.ToLower(t.Field(i).Name)
+			}
+			o := d[key]
+			if o == nil {
+				continue
+			}
+			if err = unmarshalValue(o, reflect.Indirect(f)); err != nil {
+				return
+			}
+		}
+	default:
+		err = ErrUnsupportedType(d)
 	}
-	return m, nil
+	return
 }
 
-type bencodeTorrent struct {
-	Announce string      `bencode:"announce"`
-	Info     bencodeInfo `bencode:"info"`
-}
-
-func GetTorrentInfo(filename string) (*bencodeTorrent, error) {
-	decoded, err := Decode(filename)
-	if err != nil {
-		return nil, err
-	}
-	decodedMap := decoded.(map[string]any)
-	infoMap := decodedMap["info"].(map[string]any)
-
-	info := bencodeInfo{
-		Pieces:      infoMap["pieces"].(string),
-		PieceLength: infoMap["piece length"].(int),
-		Length:      infoMap["length"].(int),
-		Name:        infoMap["name"].(string),
-	}
-
-	bencodeTorrent := bencodeTorrent{
-		Announce: decodedMap["announce"].(string),
-		Info:     info,
-	}
-	return &bencodeTorrent, nil
-}
-
-func Decode(filename string) (any, error) {
-	file, err := os.Open(filename)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	reader := bufio.NewReader(file)
-	decoder := bdecoder{reader}
-	return decoder.decode()
-}
-
-type bdecoder struct {
-	*bufio.Reader
-}
-
-func (b *bdecoder) decode() (any, error) {
-	peeked, err := b.Peek(1)
+func decode(r *bufio.Reader) (any, error) {
+	peeked, err := r.Peek(1)
 	if err != nil {
 		return nil, err
 	}
 	c := peeked[0]
 	switch {
 	case unicode.IsDigit(rune(c)):
-		return b.decodeString()
+		return decodeString(r)
 	case c == 'i':
-		return b.decodeInt()
+		return decodeInt(r)
 	case c == 'l':
-		return b.decodeList()
+		return decodeList(r)
 	case c == 'd':
-		return b.decodeDict()
+		return decodeDict(r)
 	default:
 		return nil, ErrUnsupportedType(c)
 	}
 }
 
-func (b *bdecoder) decodeString() (string, error) {
-	token, err := b.ReadString(':')
+func decodeString(r *bufio.Reader) (string, error) {
+	token, err := r.ReadString(':')
 	if err != nil {
 		return "", err
 	}
@@ -145,7 +125,7 @@ func (b *bdecoder) decodeString() (string, error) {
 		return "", err
 	}
 	str := make([]byte, length)
-	n, err := b.Read(str)
+	n, err := io.ReadFull(r, str)
 	if err != nil {
 		return "", err
 	}
@@ -157,28 +137,28 @@ func (b *bdecoder) decodeString() (string, error) {
 	return string(str), nil
 }
 
-func (b *bdecoder) decodeInt() (int, error) {
-	token, err := b.ReadString('e')
+func decodeInt(r *bufio.Reader) (int, error) {
+	token, err := r.ReadString('e')
 	if err != nil {
 		return -1, err
 	}
 	return strconv.Atoi(token[1 : len(token)-1])
 }
 
-func (b *bdecoder) decodeList() ([]any, error) {
-	b.ReadByte()
+func decodeList(r *bufio.Reader) ([]any, error) {
+	r.ReadByte()
 	l := make([]any, 0)
 	for {
-		c, err := b.Peek(1)
+		c, err := r.Peek(1)
 		if err != nil {
 			return nil, err
 		}
 		if c[0] == 'e' {
-			b.ReadByte()
+			r.ReadByte()
 			break
 		}
 
-		val, err := b.decode()
+		val, err := decode(r)
 		if err != nil {
 			return nil, err
 		}
@@ -187,25 +167,25 @@ func (b *bdecoder) decodeList() ([]any, error) {
 	return l, nil
 }
 
-func (b *bdecoder) decodeDict() (map[string]any, error) {
-	b.ReadByte()
+func decodeDict(r *bufio.Reader) (map[string]any, error) {
+	r.ReadByte()
 	dict := make(map[string]any)
 
 	for {
-		c, err := b.Peek(1)
+		c, err := r.Peek(1)
 		if err != nil {
 			return nil, err
 		}
 		if c[0] == 'e' {
-			b.ReadByte()
+			r.ReadByte()
 			break
 		}
 
-		key, err := b.decodeString()
+		key, err := decodeString(r)
 		if err != nil {
 			return nil, err
 		}
-		val, err := b.decode()
+		val, err := decode(r)
 		if err != nil {
 			return nil, err
 		}
@@ -214,46 +194,81 @@ func (b *bdecoder) decodeDict() (map[string]any, error) {
 	return dict, nil
 }
 
-func Encode(val any) (*bencoder, error) {
-	buf := bytes.Buffer{}
-	encoder := bencoder{&buf}
-	err := encoder.encode(val)
-	return &encoder, err
+func Marshal(w io.Writer, s any) error {
+	v := reflect.ValueOf(s)
+	if v.Kind() == reflect.Ptr {
+		v = v.Elem()
+	}
+	return marshalValue(w, v)
 }
 
-type bencoder struct {
-	*bytes.Buffer
-}
-
-func (b *bencoder) encode(val any) error {
-	switch v := val.(type) {
-	case string:
-		b.WriteString(fmt.Sprintf("%d:%s", len(v), v))
-		return nil
-	case int:
-		b.WriteString(fmt.Sprintf("i%de", v))
-		return nil
-	case []any:
-		b.WriteByte('l')
-		for _, item := range v {
-			b.encode(item)
-		}
-		b.WriteByte('e')
-		return nil
-	case map[string]any:
-		keys := make([]string, 0, len(v))
-		for k := range v {
-			keys = append(keys, k)
+func marshalValue(w io.Writer, v reflect.Value) (err error) {
+	kind := v.Kind()
+	switch kind {
+	case reflect.String:
+		s := v.String()
+		_, err = fmt.Fprintf(w, "%d:%s", len(s), s)
+	case reflect.Int:
+		_, err = fmt.Fprintf(w, "i%de", v.Int())
+	case reflect.Struct:
+		w.Write([]byte{'d'})
+		t := v.Type()
+		keys := make([]string, 0, v.NumField())
+		m := make(map[string]reflect.Value)
+		for i := 0; i < v.NumField(); i++ {
+			f := v.Field(i)
+			key := t.Field(i).Tag.Get("bencode")
+			if key == "" {
+				key = strings.ToLower(t.Field(i).Name)
+			}
+			keys = append(keys, key)
+			m[key] = f
 		}
 		sort.Strings(keys)
-		b.WriteByte('d')
-		for _, k := range keys {
-			b.encode(k)
-			b.encode(v[k])
+		for _, key := range keys {
+			if err = marshalValue(w, reflect.ValueOf(key)); err != nil {
+				return
+			}
+			if err = marshalValue(w, m[key]); err != nil {
+				return
+			}
 		}
-		b.WriteByte('e')
-		return nil
+		w.Write([]byte{'e'})
+	case reflect.Slice:
+		w.Write([]byte{'l'})
+		for i := 0; i < v.Len(); i++ {
+			if err = marshalValue(w, v.Index(i).Elem()); err != nil {
+				return
+			}
+		}
+		w.Write([]byte{'e'})
+	case reflect.Map:
+		key := v.Type().Key()
+		if key.Kind() != reflect.String {
+			return ErrWrongMapKey(v)
+		}
+		w.Write([]byte{'d'})
+		m := make(map[string]reflect.Value)
+		keys := v.MapKeys()
+		ks := []string{}
+		for _, key := range keys {
+			ks = append(ks, key.String())
+			m[key.String()] = v.MapIndex(key).Elem()
+		}
+		sort.Strings(ks)
+		for _, k := range ks {
+			err = marshalValue(w, reflect.ValueOf(k))
+			if err != nil {
+				return
+			}
+			err = marshalValue(w, m[k])
+			if err != nil {
+				return
+			}
+		}
+		w.Write([]byte{'e'})
 	default:
-		return ErrUnsupportedType(v)
+		err = ErrUnsupportedType(v)
 	}
+	return
 }
